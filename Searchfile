@@ -1,0 +1,147 @@
+import requests
+from bs4 import BeautifulSoup
+import time
+import json
+import csv
+import argparse
+from urllib.parse import urljoin
+
+BASE_URL = "https://www.olx.in/items/q-car-cover"
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                  "AppleWebKit/537.36 (KHTML, like Gecko) "
+                  "Chrome/118.0 Safari/537.36"
+}
+
+def fetch_page(url, params=None, timeout=15):
+    try:
+        resp = requests.get(url, headers=HEADERS, params=params, timeout=timeout)
+        resp.raise_for_status()
+        return resp.text
+    except Exception as e:
+        print(f"[!] Error fetching {url}: {e}")
+        return None
+
+def parse_listings(html, base_url="https://www.olx.in"):
+    soup = BeautifulSoup(html, "html.parser")
+    results = []
+    anchors = soup.find_all("a", href=True)
+    seen_hrefs = set()
+    for a in anchors:
+        href = a["href"].strip()
+        if not href:
+            continue
+        if ("/item/" in href or "/i/" in href) and href not in seen_hrefs:
+            seen_hrefs.add(href)
+            title = a.get_text(strip=True) or None
+            parent = a
+            for _ in range(3):
+                if parent:
+                    p_text = parent.get_text(" | ", strip=True)
+                    if p_text:
+                        break
+                    parent = parent.parent
+                else:
+                    break
+            price = None
+            location = None
+            posted = None
+            image = None
+            price_el = a.find(lambda tag: tag.name in ("span", "p", "div") and ("₹" in tag.get_text() or "Rs." in tag.get_text()))
+            if not price_el and parent:
+                price_el = parent.find(lambda tag: tag.name in ("span", "p", "div") and ("₹" in tag.get_text() or "Rs." in tag.get_text()))
+            if price_el:
+                price = price_el.get_text(separator=" ", strip=True)
+            loc_el = a.find(lambda tag: tag.name in ("span", "p", "div") and ("•" in tag.get_text() or "ago" in tag.get_text() or "km" in tag.get_text()), recursive=True)
+            if not loc_el and parent:
+                loc_el = parent.find(lambda tag: tag.name in ("span", "p", "div") and ("ago" in tag.get_text() or "km" in tag.get_text()), recursive=True)
+            if loc_el:
+                loc_text = loc_el.get_text(" | ", strip=True)
+                if "ago" in loc_text or "hour" in loc_text or "day" in loc_text:
+                    posted = loc_text
+                else:
+                    location = loc_text
+            if not location:
+                loc2 = parent.find("p", class_=lambda x: x and "location" in x.lower()) if parent else None
+                if loc2:
+                    location = loc2.get_text(strip=True)
+            if not posted:
+                posted_el = parent.find(lambda tag: tag.name in ("span", "p", "div") and ("ago" in tag.get_text() or "hour" in tag.get_text() or "day" in tag.get_text()), recursive=True) if parent else None
+                if posted_el:
+                    posted = posted_el.get_text(strip=True)
+            img = a.find("img")
+            if img and img.get("src"):
+                image = img.get("src")
+            elif img and img.get("data-src"):
+                image = img.get("data-src")
+            abs_link = href if href.startswith("http") else urljoin(base_url, href)
+            results.append({
+                "title": title or None,
+                "price": price or None,
+                "link": abs_link,
+                "location": location or None,
+                "posted": posted or None,
+                "image": image or None
+            })
+    unique = []
+    seen = set()
+    for r in results:
+        if r["link"] in seen:
+            continue
+        seen.add(r["link"])
+        unique.append(r)
+    return unique
+
+def save_json(data, filename="results.json"):
+    with open(filename, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    print(f"[+] Saved {len(data)} records to {filename}")
+
+def save_csv(data, filename="results.csv"):
+    if not data:
+        print("[!] No data to save to CSV.")
+        return
+    keys = ["title", "price", "link", "location", "posted", "image"]
+    with open(filename, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=keys)
+        writer.writeheader()
+        for row in data:
+            writer.writerow({k: (row.get(k) or "") for k in keys})
+    print(f"[+] Saved {len(data)} records to {filename}")
+
+def main(max_pages=3, delay=1.5):
+    all_results = []
+    seen_links = set()
+    for page in range(1, max_pages + 1):
+        params = {"page": page} if page > 1 else None
+        url = BASE_URL
+        print(f"[>] Fetching page {page} ...")
+        html = fetch_page(url, params=params)
+        if not html:
+            print("[!] Empty response — stopping.")
+            break
+        listings = parse_listings(html, base_url="https://www.olx.in")
+        if not listings:
+            print("[!] No listings found on this page — stopping.")
+            break
+        new_count = 0
+        for item in listings:
+            if item["link"] not in seen_links:
+                seen_links.add(item["link"])
+                all_results.append(item)
+                new_count += 1
+        print(f"[+] Page {page}: found {len(listings)} listings, {new_count} new.")
+        time.sleep(delay)
+        if new_count == 0:
+            print("[*] No new items on this page; assuming end of results.")
+            break
+    save_json(all_results, filename="results.json")
+    save_csv(all_results, filename="results.csv")
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--pages", "-p", type=int, default=3, help="Max pages to fetch (default 3)")
+    parser.add_argument("--delay", "-d", type=float, default=1.5, help="Seconds delay between requests")
+    args = parser.parse_args()
+    main(max_pages=args.pages, delay=args.delay)
